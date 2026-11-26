@@ -4,7 +4,7 @@ mod tests;
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use uuid::Uuid;
 
 const MAX_ENTRIES: usize = 1000;
@@ -29,6 +29,17 @@ impl HistoryStore {
         Self { path }
     }
 
+    /// 任意のパスを使うストア。テストで実ユーザーの履歴ファイルに書き込まないために使う
+    #[cfg(test)]
+    pub fn with_path(path: PathBuf) -> Self {
+        Self { path }
+    }
+
+    /// 履歴ファイルのパス
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
     pub fn append(&self, query: &str, connection: &str, rows: usize, duration_ms: u64) -> Result<()> {
         let entry = HistoryEntry {
             id: Uuid::new_v4().to_string(),
@@ -44,18 +55,26 @@ impl HistoryStore {
                 .with_context(|| format!("履歴ディレクトリを作成できません: {:?}", parent))?;
         }
 
-        let mut entries = self.load_all().unwrap_or_default();
-        entries.push(entry);
+        // 既存の行はパースせずそのまま引き継ぐ（パースできない行も消さない）。
+        // 読み込めないときは、既存の履歴を上書きしないよう書き込まずにエラーを返す
+        let existing = match std::fs::read_to_string(&self.path) {
+            Ok(content) => content,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+            Err(e) => {
+                return Err(e)
+                    .with_context(|| format!("履歴ファイルを読み込めません: {:?}", self.path))
+            }
+        };
+        let new_line = serde_json::to_string(&entry).context("履歴をシリアライズできません")?;
 
-        if entries.len() > MAX_ENTRIES {
-            entries = entries.split_off(entries.len() - MAX_ENTRIES);
-        }
+        let mut lines: Vec<&str> = existing
+            .lines()
+            .filter(|line| !line.trim().is_empty())
+            .collect();
+        lines.push(&new_line);
+        let start = lines.len().saturating_sub(MAX_ENTRIES);
 
-        let content: String = entries
-            .iter()
-            .map(|e| serde_json::to_string(e).unwrap_or_default())
-            .collect::<Vec<_>>()
-            .join("\n");
+        let content = lines[start..].join("\n");
         std::fs::write(&self.path, content + "\n")
             .with_context(|| format!("履歴ファイルに書き込めません: {:?}", self.path))?;
 

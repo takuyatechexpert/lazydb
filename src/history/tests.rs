@@ -90,3 +90,46 @@ fn max_entries_truncation() {
     assert_eq!(entries[0].query, "SELECT 2");
     assert_eq!(entries[999].query, "SELECT 1001");
 }
+
+/// temp_store と同じパスに、ディレクトリを作ってから `content` を書いたストアを返す
+fn temp_store_with_content(content: &[u8]) -> HistoryStore {
+    let store = temp_store();
+    std::fs::create_dir_all(store.path.parent().unwrap()).unwrap();
+    std::fs::write(&store.path, content).unwrap();
+    store
+}
+
+#[test]
+fn append_fails_without_writing_when_file_is_unreadable() {
+    let original = [0xff, 0xfe, b'\n'];
+    let store = temp_store_with_content(&original);
+
+    let result = store.append("SELECT 1", "local", 1, 10);
+
+    assert!(result.is_err(), "読み込めないのに追記が成功した");
+    assert_eq!(std::fs::read(&store.path).unwrap(), original);
+}
+
+#[test]
+fn append_keeps_unparseable_lines() {
+    let valid = serde_json::to_string(&HistoryEntry {
+        id: "1".to_string(),
+        query: "SELECT 1".to_string(),
+        connection: "local".to_string(),
+        executed_at: Utc::now(),
+        rows: 1,
+        duration_ms: 10,
+    })
+    .unwrap();
+    let store = temp_store_with_content(format!("{}\n{{broken\n", valid).as_bytes());
+
+    store.append("SELECT 2", "local", 2, 20).unwrap();
+
+    let content = std::fs::read_to_string(&store.path).unwrap();
+    let lines: Vec<&str> = content.lines().collect();
+    assert_eq!(lines.len(), 3, "{:?}", lines);
+    assert_eq!(lines[0], valid);
+    assert_eq!(lines[1], "{broken");
+    let appended: HistoryEntry = serde_json::from_str(lines[2]).unwrap();
+    assert_eq!(appended.query, "SELECT 2");
+}

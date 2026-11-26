@@ -1387,6 +1387,31 @@ async fn query_completed_from_previous_generation_is_discarded() {
 }
 
 #[tokio::test]
+async fn query_completed_shows_history_save_error_in_status() {
+    let mut app = app_reconnected_twice();
+    let tab_id = app.tabs[app.active_tab].id;
+    // 読み込めない（不正な UTF-8 の）履歴ファイルに差し替える。実ユーザーの履歴には書き込まない
+    let dir = std::env::temp_dir().join(format!("lazydb_test_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("history.ndjson");
+    std::fs::write(&path, [0xff, 0xfe, b'\n']).unwrap();
+    app.history_store = HistoryStore::with_path(path.clone());
+    let qr = QueryResult {
+        columns: vec!["a".to_string()],
+        rows: vec![vec![Some("1".to_string())]],
+        duration_ms: 5,
+    };
+
+    let _ = app.handle_event(AppEvent::QueryCompleted(Ok(qr), false, "SELECT 1".to_string(), tab_id, 2));
+
+    let expected = format!(
+        "1 rows  (0.005s)  履歴に保存できません: stream did not contain valid UTF-8 ({})",
+        path.display()
+    );
+    assert_eq!(app.status_message, Some(expected));
+}
+
+#[tokio::test]
 async fn tunnel_ready_from_previous_generation_is_killed() {
     let mut app = app_reconnected_twice();
     let child = tokio::process::Command::new("sleep")

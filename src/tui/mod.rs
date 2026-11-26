@@ -860,19 +860,22 @@ impl App {
                         Ok(qr) => {
                             let row_count = qr.rows.len();
                             let duration = qr.duration_ms;
-                            // 履歴に保存（セミコロン付き）
+                            // 履歴に保存（セミコロン付き）。失敗はステータス行に出す
+                            let mut history_error = None;
                             if let Some(ref conn) = self.active_connection {
                                 let query_with_semi = if original_query.trim_end().ends_with(';') {
                                     original_query.clone()
                                 } else {
                                     format!("{};", original_query)
                                 };
-                                let _ = self.history_store.append(
+                                if let Err(e) = self.history_store.append(
                                     &query_with_semi,
                                     &conn.name,
                                     row_count,
                                     duration,
-                                );
+                                ) {
+                                    history_error = Some(e);
+                                }
                             }
                             tab.results.set_result(qr, auto_limited, original_query.clone());
                             let analysis = CcAnalysis::from_query(&original_query);
@@ -883,11 +886,18 @@ impl App {
                                     self.maybe_auto_fetch_columns(&table);
                                 }
                             }
-                            self.status_message = Some(format!(
-                                "{} rows  ({:.3}s)",
-                                row_count,
-                                duration as f64 / 1000.0
-                            ));
+                            let summary =
+                                format!("{} rows  ({:.3}s)", row_count, duration as f64 / 1000.0);
+                            self.status_message = Some(match history_error {
+                                // 端末幅で切れても原因が読めるよう、原因をパスより前に出す
+                                Some(e) => format!(
+                                    "{}  履歴に保存できません: {} ({})",
+                                    summary,
+                                    e.root_cause(),
+                                    self.history_store.path().display()
+                                ),
+                                None => summary,
+                            });
                         }
                         Err(e) => {
                             let msg = format!("{}", e);
