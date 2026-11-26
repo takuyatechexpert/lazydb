@@ -551,6 +551,9 @@ pub struct App {
     pub session_state: SessionState,
     /// 最後に発行した接続の世代。start_connection のたびに 1 つ進める（0 は未発行）
     pub connection_generation: u64,
+    /// ウィザードで入力したパスワードをキーチェーンに書き込む関数 (接続名, パスワード)。
+    /// テストでは実際のキーチェーンに書かないよう、記録用の関数に差し替える
+    pub keychain_writer: fn(&str, &str) -> Result<()>,
 }
 
 impl App {
@@ -604,6 +607,7 @@ impl App {
             help_scroll: 0,
             session_state: SessionState::default(),
             connection_generation: 0,
+            keychain_writer: crate::config::connections::set_keychain_password,
         }
     }
 
@@ -1883,9 +1887,9 @@ impl App {
                     return std::ops::ControlFlow::Continue(());
                 }
 
-                // 接続設定を構築
+                // 接続設定を構築（検証のみ。キーチェーンへの書き込みは保存に成功してから行う）
                 match self.build_connection_from_form() {
-                    Ok(conn) => {
+                    Ok((conn, password)) => {
                         use crate::config::connections::{save_all_connections, save_connection};
 
                         let form_mode = self.new_conn_form.form_mode.clone();
@@ -1916,10 +1920,15 @@ impl App {
                                 }
                                 self.picker_cursor = idx;
                                 self.mode = AppMode::ConnectionPicker;
-                                self.status_message = Some(format!(
-                                    "接続を更新しました: {} (.bak にバックアップ済み)",
-                                    conn.name()
-                                ));
+                                self.status_message = Some(
+                                    match self.write_wizard_password(conn.name(), password) {
+                                        Ok(()) => format!(
+                                            "接続を更新しました: {} (.bak にバックアップ済み)",
+                                            conn.name()
+                                        ),
+                                        Err(msg) => msg,
+                                    },
+                                );
                             }
                             FormMode::New | FormMode::Duplicate => {
                                 if let Err(e) = save_connection(&self.connections_path, &conn) {
@@ -1928,6 +1937,12 @@ impl App {
                                 }
                                 self.connections.push(conn.clone());
                                 self.picker_cursor = self.connections.len() - 1;
+                                // キーチェーンに書けなければ、接続を始めずにピッカーに戻る（接続設定は保存済み）
+                                if let Err(msg) = self.write_wizard_password(conn.name(), password) {
+                                    self.mode = AppMode::ConnectionPicker;
+                                    self.status_message = Some(msg);
+                                    return std::ops::ControlFlow::Continue(());
+                                }
                                 // パスワードを解決できなければ、保存だけしてピッカーに戻る
                                 let name = conn.name().to_string();
                                 if let Err(e) = self.start_connection(conn) {
@@ -1951,8 +1966,31 @@ impl App {
         std::ops::ControlFlow::Continue(())
     }
 
-    /// フォームから ConnectionConfig を構築する
-    fn build_connection_from_form(&self) -> std::result::Result<ConnectionConfig, String> {
+    /// ウィザードで入力したパスワードを `keychain_writer` でキーチェーンに書き込む。
+    /// 入力が無ければ何もしない。失敗したらステータスに出すメッセージを返す
+    fn write_wizard_password(
+        &self,
+        name: &str,
+        password: Option<String>,
+    ) -> std::result::Result<(), String> {
+        let Some(password) = password else {
+            return Ok(());
+        };
+        (self.keychain_writer)(name, &password).map_err(|e| {
+            format!(
+                "接続を保存しましたが、パスワードをキーチェーンに保存できませんでした: {:#}",
+                e
+            )
+        })
+    }
+
+    /// フォームを検証して ConnectionConfig を構築する。副作用は無い。
+    ///
+    /// パスワードが入力されていれば、password を `keychain:NAME` にした設定と、
+    /// キーチェーンに書き込む予定のパスワードを返す（書き込みは保存に成功してから呼び出し側で行う）
+    fn build_connection_from_form(
+        &self,
+    ) -> std::result::Result<(ConnectionConfig, Option<String>), String> {
         let form = &self.new_conn_form;
         let db_type = form.db_type.to_db_type();
 
@@ -1960,6 +1998,18 @@ impl App {
 
         if name.is_empty() {
             return Err("name は必須です".to_string());
+        }
+
+        // 名前の重複: New / Duplicate は既存のどの接続とも同じ名前にできない。
+        // Edit は名前を変えたときだけ確かめる（手書きの設定ファイルに重複があっても、改名しなければ保存できる）
+        let name_taken = match form.form_mode {
+            FormMode::Edit(idx) if self.connections.get(idx).is_some_and(|c| c.name() == name) => {
+                false
+            }
+            _ => self.connections.iter().any(|c| c.name() == name),
+        };
+        if name_taken {
+            return Err(format!("同じ名前の接続がすでにあります: {}", name));
         }
 
         let label = {
@@ -1975,12 +2025,13 @@ impl App {
             if path.is_empty() {
                 return Err("path は必須です".to_string());
             }
-            return Ok(ConnectionConfig::Sqlite(SqliteConfig {
+            let conn = ConnectionConfig::Sqlite(SqliteConfig {
                 name,
                 label,
                 readonly,
                 path,
-            }));
+            });
+            return Ok((conn, None));
         }
 
         let database = form.get("database").to_string();
@@ -1992,14 +2043,11 @@ impl App {
         let password_raw = form.get("password").to_string();
 
         // パスワードの決定ロジック
-        // - 入力あり: keychain に保存して `keychain:NAME` を設定
+        // - 入力あり: `keychain:NAME` を設定し、入力値を書き込む予定のパスワードとして返す
         // - 入力空かつ編集モード: 既存接続の password フィールドを維持
         // - 入力空かつ新規/複製: None
-        let password_field = if !password_raw.is_empty() {
-            use crate::config::connections::set_keychain_password;
-            if let Err(e) = set_keychain_password(&name, &password_raw) {
-                return Err(format!("キーチェーン保存エラー: {}", e));
-            }
+        let password = (!password_raw.is_empty()).then_some(password_raw);
+        let password_field = if password.is_some() {
             Some(format!("keychain:{}", name))
         } else if let FormMode::Edit(idx) = &form.form_mode {
             self.connections
@@ -2011,12 +2059,12 @@ impl App {
 
         use crate::config::connections::{DirectConfig, SshConfig, SsmConfig};
 
-        match form.conn_type {
+        let conn = match form.conn_type {
             ConnFormType::Direct => {
                 let port: u16 = form.get("port").parse().unwrap_or(db_type.default_port());
                 let host = form.get("host").to_string();
 
-                Ok(ConnectionConfig::Direct(DirectConfig {
+                ConnectionConfig::Direct(DirectConfig {
                     name,
                     label,
                     readonly,
@@ -2026,7 +2074,7 @@ impl App {
                     database,
                     user,
                     password: password_field,
-                }))
+                })
             }
             ConnFormType::Ssh => {
                 let ssh_host = form.get("ssh_host").to_string();
@@ -2047,7 +2095,7 @@ impl App {
                     return Err("local_port は必須です".to_string());
                 }
 
-                Ok(ConnectionConfig::Ssh(SshConfig {
+                ConnectionConfig::Ssh(SshConfig {
                     name,
                     label,
                     readonly,
@@ -2060,7 +2108,7 @@ impl App {
                     database,
                     user,
                     password: password_field,
-                }))
+                })
             }
             ConnFormType::Ssm => {
                 let instance_id = form.get("instance_id").to_string();
@@ -2089,7 +2137,7 @@ impl App {
                     return Err("local_port は必須です".to_string());
                 }
 
-                Ok(ConnectionConfig::Ssm(SsmConfig {
+                ConnectionConfig::Ssm(SsmConfig {
                     name,
                     label,
                     readonly,
@@ -2104,9 +2152,10 @@ impl App {
                     database,
                     user,
                     password: password_field,
-                }))
+                })
             }
-        }
+        };
+        Ok((conn, password))
     }
 
     fn open_history_picker(&mut self) {

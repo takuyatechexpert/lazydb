@@ -946,6 +946,153 @@ async fn wizard_save_writes_back_to_loaded_connections_file() {
     assert_eq!(names, ["a2", "a2-copy"], "status: {:?}", app.status_message);
 }
 
+// ── 接続ウィザード: キーチェーンには、検証と保存に成功してから書き込む ──
+
+thread_local! {
+    /// テスト用のキーチェーン書き込み関数が受け取った (接続名, パスワード)
+    static KEYCHAIN_WRITES: std::cell::RefCell<Vec<(String, String)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// 実際のキーチェーンには書かず、呼び出しを記録する
+fn record_keychain_write(name: &str, password: &str) -> Result<()> {
+    KEYCHAIN_WRITES.with(|w| w.borrow_mut().push((name.to_string(), password.to_string())));
+    Ok(())
+}
+
+fn recorded_keychain_writes() -> Vec<(String, String)> {
+    KEYCHAIN_WRITES.with(|w| w.borrow().clone())
+}
+
+/// キーチェーン書き込みを記録用の関数に差し替え、記録を空にする
+fn use_recording_keychain(app: &mut App) {
+    KEYCHAIN_WRITES.with(|w| w.borrow_mut().clear());
+    app.keychain_writer = record_keychain_write;
+}
+
+/// 新規接続ウィザードにフォームの値を入れて、Enter で保存する
+fn submit_new_connection(app: &mut App, conn_type: ConnFormType, values: &[(&str, &str)]) {
+    use_recording_keychain(app);
+    app.mode = AppMode::NewConnectionWizard;
+    app.new_conn_form = NewConnectionForm::new();
+    app.new_conn_form.conn_type = conn_type;
+    app.new_conn_form.rebuild_fields();
+    for (field, value) in values {
+        app.new_conn_form.set_field(field, value);
+    }
+    app.new_conn_form.cursor = 2; // name 行
+    let _ = app.handle_key(key(KeyCode::Enter));
+}
+
+#[test]
+fn wizard_validation_error_does_not_write_keychain() {
+    let mut app = test_app();
+
+    // SSH の ssh_host が空のまま、パスワードを入れて保存する
+    submit_new_connection(
+        &mut app,
+        ConnFormType::Ssh,
+        &[("name", "x"), ("database", "db"), ("password", "secret")],
+    );
+
+    let status = app.status_message.clone().unwrap_or_default();
+    assert!(status.contains("ssh_host は必須です"), "status: {status}");
+    assert!(recorded_keychain_writes().is_empty());
+}
+
+#[test]
+fn wizard_save_failure_does_not_write_keychain() {
+    // test_app の保存先は書き込めないので、接続設定ファイルへの保存に失敗する
+    let mut app = test_app();
+
+    submit_new_connection(
+        &mut app,
+        ConnFormType::Direct,
+        &[("name", "x"), ("database", "db"), ("password", "secret")],
+    );
+
+    let status = app.status_message.clone().unwrap_or_default();
+    assert!(status.contains("保存エラー"), "status: {status}");
+    assert!(recorded_keychain_writes().is_empty());
+}
+
+#[tokio::test]
+async fn wizard_rejects_new_connection_with_existing_name() {
+    use crate::config::connections::load_connections;
+
+    // 重複を見逃すと接続が始まってキーチェーンを読みにいくので、実在しえない名前にする
+    let name = "lazydb-test-issue29-dup";
+    let dir = std::env::temp_dir().join(format!("lazydb_test_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("connections.yml");
+    std::fs::write(
+        &path,
+        format!("- type: sqlite\n  name: {name}\n  path: /nonexistent-lazydb-test/a.db\n"),
+    )
+    .unwrap();
+    let (tx, _rx) = mpsc::channel(10);
+    let mut app = App::new(
+        load_connections(&path).unwrap(),
+        path.clone(),
+        AppConfig::default(),
+        tx,
+    );
+
+    submit_new_connection(
+        &mut app,
+        ConnFormType::Direct,
+        &[("name", name), ("database", "db"), ("password", "secret")],
+    );
+
+    let saved = load_connections(&path);
+    let _ = std::fs::remove_dir_all(&dir);
+    let saved = saved.unwrap();
+    assert_eq!(saved.len(), 1, "status: {:?}", app.status_message);
+    assert_eq!(app.connections.len(), 1);
+    assert!(recorded_keychain_writes().is_empty());
+    assert!(matches!(app.mode, AppMode::NewConnectionWizard));
+    let status = app.status_message.clone().unwrap_or_default();
+    assert!(status.contains("同じ名前の接続"), "status: {status}");
+}
+
+#[test]
+fn wizard_edit_writes_password_to_keychain_after_saving() {
+    use crate::config::connections::load_connections;
+
+    let dir = std::env::temp_dir().join(format!("lazydb_test_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("connections.yml");
+    std::fs::write(
+        &path,
+        "- type: direct\n  name: pg\n  host: 127.0.0.1\n  database: x\n  user: x\n",
+    )
+    .unwrap();
+    let (tx, _rx) = mpsc::channel(10);
+    let mut app = App::new(
+        load_connections(&path).unwrap(),
+        path.clone(),
+        AppConfig::default(),
+        tx,
+    );
+    use_recording_keychain(&mut app);
+
+    // e で pg を開き、パスワードだけ入れて保存する
+    let _ = app.handle_key(key(KeyCode::Char('e')));
+    app.new_conn_form.set_field("password", "secret");
+    let _ = app.handle_key(key(KeyCode::Enter));
+
+    let saved = load_connections(&path);
+    let _ = std::fs::remove_dir_all(&dir);
+    let saved = saved.unwrap();
+    assert_eq!(
+        recorded_keychain_writes(),
+        vec![("pg".to_string(), "secret".to_string())],
+        "status: {:?}",
+        app.status_message
+    );
+    assert_eq!(saved[0].password_field(), Some("keychain:pg"));
+}
+
 // ── 履歴ピッカー: 狭い端末でも描画できる ──
 
 #[test]
