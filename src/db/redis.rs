@@ -12,8 +12,7 @@ use tokio::sync::Mutex;
 /// 例: `GET foo` / `KEYS user:*` / `HGETALL myhash` / `SELECT 0`
 pub struct RedisAdapter {
     connection_url: String,
-    /// SELECT n でセッション中に切り替えられた現在の DB 番号
-    /// （fetch_columns 等のサンプル取得時に同じ DB を使うため保持）
+    /// connect() で確立し、コマンド実行とスキーマ取得に使う Redis 接続。
     conn: Option<Arc<Mutex<MultiplexedConnection>>>,
 }
 
@@ -135,20 +134,26 @@ impl DbAdapter for RedisAdapter {
         let mut guard = conn.lock().await;
 
         // SELECT で対象 DB に切り替え（このコネクションのみに影響）
-        let _: redis::RedisResult<String> = redis::cmd("SELECT")
+        redis::cmd("SELECT")
             .arg(db_index)
-            .query_async(&mut *guard)
-            .await;
+            .query_async::<String>(&mut *guard)
+            .await
+            .map_err(|e| {
+                let reason = redis_error_message(&e);
+                anyhow::anyhow!("db{db_index} に切り替えられません: {reason}")
+            })?;
 
         // SCAN でサンプルキーを最大 50 件取得
-        let scan_res: redis::RedisResult<(String, Vec<String>)> = redis::cmd("SCAN")
+        let (_, keys): (String, Vec<String>) = redis::cmd("SCAN")
             .arg(0)
             .arg("COUNT")
             .arg(50)
             .query_async(&mut *guard)
-            .await;
-
-        let keys = scan_res.map(|(_, k)| k).unwrap_or_default();
+            .await
+            .map_err(|e| {
+                let reason = redis_error_message(&e);
+                anyhow::anyhow!("db{db_index} のキーを取得できません: {reason}")
+            })?;
 
         // 型情報を TYPE コマンドで補完（取れなければ "unknown"）
         let mut columns = Vec::with_capacity(keys.len());
@@ -165,6 +170,13 @@ impl DbAdapter for RedisAdapter {
         }
 
         Ok(columns)
+    }
+}
+
+fn redis_error_message(error: &redis::RedisError) -> String {
+    match (error.code(), error.detail()) {
+        (Some(code), Some(detail)) => format!("{code} {detail}"),
+        _ => error.to_string(),
     }
 }
 
@@ -312,6 +324,73 @@ fn value_to_string(v: Value) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::io::AsyncWriteExt;
+    use tokio::net::TcpListener;
+
+    async fn fetch_db8_with_responses(
+        select_response: &str,
+        scan_response: &str,
+    ) -> (Result<Vec<ColumnInfo>>, Vec<String>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = async {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut decoder = Default::default();
+            let mut commands = Vec::new();
+            loop {
+                let request = match redis::parse_redis_value_async(&mut decoder, &mut socket).await
+                {
+                    Ok(value) => value,
+                    Err(err) if err.is_connection_dropped() => break,
+                    Err(err) => panic!("invalid Redis request: {err}"),
+                };
+                let args: Vec<String> = redis::from_redis_value(&request).unwrap();
+                let response = match args[0].as_str() {
+                    "CLIENT" => "+OK\r\n",
+                    "PING" => "+PONG\r\n",
+                    "SELECT" => {
+                        assert_eq!(&args[1..], ["8"]);
+                        select_response
+                    }
+                    "SCAN" => scan_response,
+                    command => panic!("unexpected command: {command}"),
+                };
+                commands.push(args[0].clone());
+                socket.write_all(response.as_bytes()).await.unwrap();
+            }
+            commands
+        };
+        let client = async {
+            let mut adapter =
+                RedisAdapter::new("127.0.0.1".into(), port, "0".into(), String::new(), None);
+            adapter.connect().await.unwrap();
+            adapter.fetch_columns("db8").await
+        };
+        tokio::join!(client, server)
+    }
+
+    #[tokio::test]
+    async fn fetch_columns_select_error_skips_scan() {
+        let (result, commands) = fetch_db8_with_responses(
+            "-ERR DB index is out of range\r\n",
+            "*2\r\n$1\r\n0\r\n*0\r\n",
+        )
+        .await;
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            "db8 に切り替えられません: ERR DB index is out of range"
+        );
+        assert!(!commands.iter().any(|cmd| cmd == "SCAN"));
+    }
+
+    #[tokio::test]
+    async fn fetch_columns_returns_scan_error() {
+        let (result, _) = fetch_db8_with_responses("+OK\r\n", "-ERR SCAN disabled\r\n").await;
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            "db8 のキーを取得できません: ERR SCAN disabled"
+        );
+    }
 
     #[test]
     fn tokenize_simple_command() {
