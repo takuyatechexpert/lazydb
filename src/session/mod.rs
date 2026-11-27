@@ -5,6 +5,7 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TabSnapshot {
@@ -42,6 +43,25 @@ impl SessionState {
     }
 }
 
+/// `SessionStore::load` の結果。読み込んだ状態と、読めずに退避したときの報告を持つ。
+#[derive(Debug, Default)]
+pub struct LoadOutcome {
+    pub state: SessionState,
+    /// ファイルはあったが読み込めなかった・壊れていたときだけ Some
+    pub recovery: Option<Recovery>,
+}
+
+/// 読み込めなかったセッションファイルを退避した結果。
+#[derive(Debug)]
+pub struct Recovery {
+    /// 読み込めなかったセッションファイルのパス
+    pub path: PathBuf,
+    /// 読み込めなかった原因（読み込みエラー・パースエラーの文字列）
+    pub cause: String,
+    /// 退避先のパス。退避の rename に失敗したときはその原因
+    pub moved_to: std::result::Result<PathBuf, String>,
+}
+
 /// クエリタブの内容を `~/.local/share/lazydb/session.json` に永続化するストア。
 pub struct SessionStore {
     path: PathBuf,
@@ -58,18 +78,45 @@ impl SessionStore {
         Self { path }
     }
 
-    /// 保存済みセッションを読み込む。ファイル無し・破損時は空の SessionState を返す。
-    pub fn load(&self) -> SessionState {
-        if !self.path.exists() {
-            return SessionState::default();
-        }
-        let content = match std::fs::read_to_string(&self.path) {
-            Ok(c) => c,
-            Err(_) => return SessionState::default(),
+    /// 保存済みセッションを読み込む。
+    ///
+    /// ファイルが無ければ空の状態を返す。読み込めない・壊れているときは、終了時の保存で
+    /// 上書きして消さないよう、元のファイルを `<ファイル名>.corrupt.<UNIX 秒>` へ退避してから
+    /// 空の状態を返し、退避したことを `recovery` で知らせる。
+    pub fn load(&self) -> LoadOutcome {
+        let cause = match std::fs::read_to_string(&self.path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return LoadOutcome::default(),
+            Err(e) => e.to_string(),
+            Ok(content) => match serde_json::from_str(&content) {
+                Ok(state) => {
+                    return LoadOutcome {
+                        state,
+                        recovery: None,
+                    }
+                }
+                Err(e) => e.to_string(),
+            },
         };
-        serde_json::from_str(&content).unwrap_or_default()
+        let secs = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let backup = self.sibling_path(&format!(".corrupt.{}", secs));
+        let moved_to = std::fs::rename(&self.path, &backup)
+            .map(|_| backup)
+            .map_err(|e| e.to_string());
+        LoadOutcome {
+            state: SessionState::default(),
+            recovery: Some(Recovery {
+                path: self.path.clone(),
+                cause,
+                moved_to,
+            }),
+        }
     }
 
+    /// セッションを保存する。同じディレクトリの一時ファイルに書いてから差し替えるので、
+    /// 失敗しても既存のファイルは変わらない。
     pub fn save(&self, state: &SessionState) -> Result<()> {
         if let Some(parent) = self.path.parent() {
             std::fs::create_dir_all(parent)
@@ -77,10 +124,22 @@ impl SessionStore {
         }
         let content = serde_json::to_string_pretty(state)
             .context("セッションのシリアライズに失敗しました")?;
-        std::fs::write(&self.path, content)
+        // 複数のインスタンスが同時に終了しても混ざらないよう、一時ファイル名に PID を入れる
+        let tmp = self.sibling_path(&format!(".tmp.{}", std::process::id()));
+        std::fs::write(&tmp, content)
+            .with_context(|| format!("セッションを書き込めません: {:?}", tmp))?;
+        // 差し替え後のファイルが既定の権限で見えないよう、rename の前に権限を付ける
+        ensure_secure_permissions(&tmp);
+        std::fs::rename(&tmp, &self.path)
             .with_context(|| format!("セッションを書き込めません: {:?}", self.path))?;
-        ensure_secure_permissions(&self.path);
         Ok(())
+    }
+
+    /// セッションファイルと同じディレクトリにある、ファイル名に `suffix` を足したパス
+    fn sibling_path(&self, suffix: &str) -> PathBuf {
+        let mut name = self.path.file_name().unwrap_or_default().to_os_string();
+        name.push(suffix);
+        self.path.with_file_name(name)
     }
 }
 

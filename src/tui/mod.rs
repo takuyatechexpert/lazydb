@@ -20,7 +20,7 @@ use crate::db::{
 };
 use crate::export::{self, ExportFormat};
 use crate::history::{HistoryEntry, HistoryStore};
-use crate::session::{ConnectionSession, SessionState, TabSnapshot};
+use crate::session::{ConnectionSession, LoadOutcome, SessionState, TabSnapshot};
 use crate::tunnel::Tunnel;
 use anyhow::Result;
 use crossterm::{
@@ -549,6 +549,9 @@ pub struct App {
     /// 接続単位で永続化したタブ群のインメモリキャッシュ。
     /// 接続切替時に「直前の接続のタブ群を取り込み → 次の接続のタブ群を展開」する。
     pub session_state: SessionState,
+    /// 起動時の通知（セッションを読み込めず退避したことなど）。
+    /// ある間はフッターに status_message より優先して出し、最初のキー入力・貼り付けで消す
+    pub startup_notice: Option<String>,
     /// 最後に発行した接続の世代。start_connection のたびに 1 つ進める（0 は未発行）
     pub connection_generation: u64,
     /// ウィザードで入力したパスワードをキーチェーンに書き込む関数 (接続名, パスワード)。
@@ -606,6 +609,7 @@ impl App {
             pending_z: false,
             help_scroll: 0,
             session_state: SessionState::default(),
+            startup_notice: None,
             connection_generation: 0,
             keychain_writer: crate::config::connections::set_keychain_password,
         }
@@ -642,6 +646,26 @@ impl App {
         self.active_connection
             .as_ref()
             .is_some_and(|c| c.generation == generation)
+    }
+
+    /// 起動時に読み込んだセッションを取り込む。読めずに退避していたら、その旨を通知に設定する
+    pub fn apply_loaded_session(&mut self, outcome: LoadOutcome) {
+        self.session_state = outcome.state;
+        // 120 桁の端末で原因まで読めるよう、ファイル名だけにして固定の文言を削り、原因より前に置く
+        let file_name = |path: &std::path::Path| {
+            path.file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default()
+        };
+        self.startup_notice = outcome.recovery.map(|recovery| match recovery.moved_to {
+            Ok(backup) => format!(
+                "{} を {} に退避: {}",
+                file_name(&recovery.path),
+                file_name(&backup),
+                recovery.cause
+            ),
+            Err(e) => format!("セッションを読み込めず、退避もできませんでした: {}", e),
+        });
     }
 
     /// 接続を始める。ピッカーの Enter・ウィザードの保存・起動時の自動接続で共通の処理。
@@ -789,8 +813,15 @@ impl App {
 
     pub fn handle_event(&mut self, event: AppEvent) -> std::ops::ControlFlow<()> {
         match event {
-            AppEvent::Key(key) => self.handle_key(key),
-            AppEvent::Paste(text) => self.handle_paste(text),
+            // 起動時の通知は最初のキー入力・貼り付けで消す（入力自体は通常どおり処理する）
+            AppEvent::Key(key) => {
+                self.startup_notice = None;
+                self.handle_key(key)
+            }
+            AppEvent::Paste(text) => {
+                self.startup_notice = None;
+                self.handle_paste(text)
+            }
             AppEvent::Tick => {
                 self.schema.tick();
                 let idx = self.active_tab;
@@ -2595,7 +2626,12 @@ fn render_header(f: &mut Frame, app: &App, area: Rect) {
 const SPINNER_FRAMES: &[&str] = &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 
 fn render_footer(f: &mut Frame, app: &App, area: Rect) {
-    let msg = app.status_message.as_deref().unwrap_or("");
+    // 起動時の通知がある間は、status_message の更新（接続中・テーブル取得など）より優先して出す
+    let msg = app
+        .startup_notice
+        .as_deref()
+        .or(app.status_message.as_deref())
+        .unwrap_or("");
     let active_editor = app.active_editor();
     let (panel_label, mode_span) = match app.active_panel {
         Panel::Schema => ("Schema".to_string(), None),
@@ -2687,7 +2723,7 @@ pub async fn run(
     // 接続別セッションをインメモリへロード。
     // 実際のタブ展開は「接続が決まったタイミング」で行うため、ここでは状態だけ持っておく。
     let session_store = crate::session::SessionStore::new();
-    app.session_state = session_store.load();
+    app.apply_loaded_session(session_store.load());
 
     // 初期接続の決定: --connection > config.default_connection > ピッカー表示
     let auto_conn_name = initial_connection

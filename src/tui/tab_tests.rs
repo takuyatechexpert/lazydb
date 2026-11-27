@@ -1160,6 +1160,57 @@ fn new_conn_form_masks_cjk_password_one_star_per_char() {
     );
 }
 
+// ── 起動時の通知: セッションを退避したことを最初のキー入力までフッターに出す ──
+
+#[test]
+fn startup_notice_stays_in_footer_until_first_key() {
+    use ratatui::{backend::TestBackend, Terminal};
+    use unicode_width::UnicodeWidthStr;
+
+    // 画面全体を 120 桁で描画し、最下行（フッター）を返す。全角文字の後ろの継続セルは読み飛ばす
+    fn footer(app: &mut App) -> String {
+        let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
+        terminal.draw(|f| render(f, app)).unwrap();
+        let buf = terminal.backend().buffer();
+        let y = buf.area.height - 1;
+        let mut line = String::new();
+        let mut x = 0;
+        while x < buf.area.width {
+            let symbol = buf[(x, y)].symbol();
+            line.push_str(symbol);
+            x += symbol.width().max(1) as u16;
+        }
+        line
+    }
+
+    let mut app = test_app();
+    app.apply_loaded_session(LoadOutcome {
+        state: SessionState::default(),
+        recovery: Some(crate::session::Recovery {
+            path: PathBuf::from("/data/lazydb/session.json"),
+            cause: "key must be a string at line 1 column 2".to_string(),
+            moved_to: Ok(PathBuf::from("/data/lazydb/session.json.corrupt.1700000000")),
+        }),
+    });
+    // 自動接続やテーブル取得で status_message が上書きされても、通知は残る
+    app.status_message = Some("3 テーブルを取得しました".to_string());
+
+    // 120 桁でも serde のパースエラーが行・列まで読める
+    let before = footer(&mut app);
+    assert!(
+        before.contains(
+            "session.json を session.json.corrupt.1700000000 に退避: key must be a string at line 1 column 2"
+        ),
+        "footer: {before}"
+    );
+
+    let _ = app.handle_event(AppEvent::Key(key(KeyCode::Char('j'))));
+
+    let after = footer(&mut app);
+    assert!(after.contains("3 テーブルを取得しました"), "footer: {after}");
+    assert!(!after.contains("session.json.corrupt"), "footer: {after}");
+}
+
 // ── メインループ: エラーで抜けてもセッションを保存する ──
 
 /// 描画だけが失敗するバックエンド。stdout に書けなくなった端末（EPIPE 等）の代わりに使う
@@ -1221,7 +1272,7 @@ async fn main_loop_error_still_saves_session() {
     let mut terminal = Terminal::new(backend).unwrap();
     let result = run_main_loop_and_save(&mut terminal, &mut app, &mut rx, &store).await;
 
-    let saved = store.load();
+    let saved = store.load().state;
     let _ = std::fs::remove_dir_all(&dir);
     assert!(result.is_err(), "描画の失敗がエラーとして返っていない");
     let session = saved
