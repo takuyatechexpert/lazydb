@@ -1,10 +1,10 @@
-use anyhow::{bail, Context, Result};
-use tokio::process::{Child, Command};
+use anyhow::{Context, Result};
+use tokio::process::Command;
 
-use super::{ensure_port_free, wait_for_port};
+use super::{ensure_port_free, TunnelProcess};
 
 pub struct SsmTunnel {
-    child: Child,
+    process: TunnelProcess,
 }
 
 impl SsmTunnel {
@@ -54,17 +54,11 @@ impl SsmTunnel {
             .spawn()
             .context("SSM トンネルプロセスの起動に失敗しました")?;
 
-        let mut tunnel = Self { child };
-
-        if let Err(e) = wait_for_port(local_port).await {
-            tunnel.kill().await;
-            bail!("SSM トンネルのポート待機に失敗しました: {}", e);
-        }
-
-        Ok(tunnel)
+        let process = TunnelProcess::establish(child, local_port, "SSM").await?;
+        Ok(Self { process })
     }
 
     pub async fn kill(&mut self) {
-        let _ = self.child.kill().await;
+        self.process.kill().await;
     }
 }
