@@ -1,4 +1,5 @@
 use crate::db::adapter::{ColumnInfo, DbAdapter, QueryResult, TableInfo};
+use crate::db::format::format_binary;
 use anyhow::{Context, Result};
 use sqlx::postgres::PgPoolOptions;
 use sqlx::{Column, PgPool, Row};
@@ -289,21 +290,6 @@ fn get_pg_value(row: &sqlx::postgres::PgRow, index: usize) -> Option<String> {
     Some(s)
 }
 
-/// バイナリデータを 16 進文字列で表示する（先頭 32 byte で打ち切り）
-fn format_binary(bytes: &[u8]) -> String {
-    const MAX: usize = 32;
-    let head: String = bytes
-        .iter()
-        .take(MAX)
-        .map(|b| format!("{:02x}", b))
-        .collect();
-    if bytes.len() > MAX {
-        format!("0x{}…({} bytes)", head, bytes.len())
-    } else {
-        format!("0x{}", head)
-    }
-}
-
 /// PostgreSQL の配列型を簡易フォーマットする
 fn format_pg_array(row: &sqlx::postgres::PgRow, index: usize, type_name: &str) -> String {
     let elem = type_name.trim_end_matches("[]");
@@ -344,27 +330,5 @@ fn format_pg_array(row: &sqlx::postgres::PgRow, index: usize, type_name: &str) -
             .try_get::<Vec<String>, _>(index)
             .map(|v| format!("{:?}", v))
             .unwrap_or_default(),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn format_binary_short_returns_hex_with_prefix() {
-        assert_eq!(format_binary(&[0x01, 0x02, 0x03]), "0x010203");
-    }
-
-    #[test]
-    fn format_binary_empty_returns_prefix_only() {
-        assert_eq!(format_binary(&[]), "0x");
-    }
-
-    #[test]
-    fn format_binary_truncates_long_bytes() {
-        let bytes = vec![0xff; 50];
-        let s = format_binary(&bytes);
-        assert!(s.contains("…(50 bytes)"));
     }
 }

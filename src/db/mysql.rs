@@ -1,4 +1,5 @@
 use crate::db::adapter::{ColumnInfo, DbAdapter, QueryResult, TableInfo};
+use crate::db::format::format_binary;
 use anyhow::{Context, Result};
 use sqlx::mysql::MySqlPoolOptions;
 use sqlx::{Column, Executor, MySqlPool, Row};
@@ -241,44 +242,4 @@ fn get_mysql_value(row: &sqlx::mysql::MySqlRow, index: usize) -> Option<String> 
             .unwrap_or_default(),
     };
     Some(s)
-}
-
-/// バイナリデータを 16 進文字列で表示する（先頭 32 byte で打ち切り）
-fn format_binary(bytes: &[u8]) -> String {
-    const MAX: usize = 32;
-    let head: String = bytes
-        .iter()
-        .take(MAX)
-        .map(|b| format!("{:02x}", b))
-        .collect();
-    if bytes.len() > MAX {
-        format!("0x{}…({} bytes)", head, bytes.len())
-    } else {
-        format!("0x{}", head)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn format_binary_short_returns_hex_with_prefix() {
-        assert_eq!(format_binary(&[0xde, 0xad, 0xbe, 0xef]), "0xdeadbeef");
-    }
-
-    #[test]
-    fn format_binary_empty_returns_prefix_only() {
-        assert_eq!(format_binary(&[]), "0x");
-    }
-
-    #[test]
-    fn format_binary_truncates_long_bytes() {
-        let bytes = vec![0xab; 100];
-        let s = format_binary(&bytes);
-        assert!(s.starts_with("0x"));
-        assert!(s.contains("…(100 bytes)"));
-        // 0x + 32 byte * 2 hex = 66 文字までは含まれる
-        assert!(s.len() > 66);
-    }
 }
